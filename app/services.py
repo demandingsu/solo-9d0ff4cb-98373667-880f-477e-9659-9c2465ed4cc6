@@ -35,6 +35,11 @@ class OrderConfirmed(RuntimeError):
 # ---------------------------------------------------------------------------
 
 def frame_view(row: sqlite3.Row | dict) -> dict[str, Any]:
+    keys = row.keys() if hasattr(row, "keys") else []
+    subject = None
+    if "subject_x" in keys and row["subject_x"] is not None:
+        subject = {"x": row["subject_x"], "y": row["subject_y"],
+                   "w": row["subject_w"], "h": row["subject_h"]}
     return {
         "id": row["id"],
         "position": row["position"],
@@ -45,6 +50,9 @@ def frame_view(row: sqlite3.Row | dict) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "url": f"/media/frame/{row['id']}?v={short_sha(row['sha256'], 12)}",
+        "subject_box": subject,
+        "subject_stale": bool(row["subject_stale"]) if "subject_stale" in keys else False,
+        "cut_after": bool(row["cut_after"]) if "cut_after" in keys else False,
     }
 
 
@@ -116,7 +124,9 @@ def replace_frame_image(db: sqlite3.Connection, frame_id: str, filename: str, da
     db.execute(
         """UPDATE frames
            SET image_path = ?, sha256 = ?, width = ?, height = ?,
-               orig_name = ?, updated_at = ?
+               orig_name = ?, updated_at = ?,
+               -- 带主体框的画格换图后必须重新确认主体框
+               subject_stale = CASE WHEN subject_x IS NOT NULL THEN 1 ELSE 0 END
            WHERE id = ?""",
         (str(dest), digest, width, height, safe_filename(filename), now_iso(), frame_id),
     )
@@ -539,7 +549,9 @@ def confirm_order(db: sqlite3.Connection, order_id: str) -> dict[str, Any]:
             db.execute(
                 """UPDATE frames
                    SET image_path = ?, sha256 = ?, width = ?, height = ?,
-                       orig_name = ?, updated_at = ?
+                       orig_name = ?, updated_at = ?,
+                       -- 补拍替换同样是换图，带框画格需要重新确认主体框
+                       subject_stale = CASE WHEN subject_x IS NOT NULL THEN 1 ELSE 0 END
                    WHERE id = ?""",
                 (str(new_path), digest, width, height,
                  item_row["replacement_name"] or "reshoot.png", ts,

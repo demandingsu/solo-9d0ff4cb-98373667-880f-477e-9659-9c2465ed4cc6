@@ -22,7 +22,14 @@ CREATE TABLE IF NOT EXISTS frames (
     width        INTEGER NOT NULL DEFAULT 0,
     height       INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    -- 竖屏取景：主体框（像素坐标，可空）、换图后待重新确认、此格之后是否允许换构图
+    subject_x      INTEGER,
+    subject_y      INTEGER,
+    subject_w      INTEGER,
+    subject_h      INTEGER,
+    subject_stale  INTEGER NOT NULL DEFAULT 0,
+    cut_after      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS orders (
@@ -65,6 +72,28 @@ CREATE TABLE IF NOT EXISTS order_refs (
     UNIQUE (item_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_order_refs_item ON order_refs(item_id);
+
+-- 竖屏取景：全镜头共用一组裁窗像素尺寸（单行 id=1）
+CREATE TABLE IF NOT EXISTS portrait_settings (
+    id                       INTEGER PRIMARY KEY CHECK (id = 1),
+    crop_w                   INTEGER NOT NULL,
+    crop_h                   INTEGER NOT NULL,
+    updated_at               TEXT NOT NULL,
+    last_attempt_at          TEXT,
+    last_attempt_fingerprint TEXT,
+    last_conflict_json       TEXT
+);
+
+-- 竖屏取景的成功排布结果；page 只认最新一条，并用 fingerprint 判断是否过期
+CREATE TABLE IF NOT EXISTS portrait_plans (
+    id            TEXT PRIMARY KEY,
+    created_at    TEXT NOT NULL,
+    crop_w        INTEGER NOT NULL,
+    crop_h        INTEGER NOT NULL,
+    fingerprint   TEXT NOT NULL,
+    cut_count     INTEGER NOT NULL,
+    segments_json TEXT NOT NULL
+);
 """
 
 
@@ -91,4 +120,21 @@ def close_db(_exc=None) -> None:
 def init_db() -> None:
     db = get_db()
     db.executescript(SCHEMA)
+    _migrate_columns(db)
     db.commit()
+
+
+def _migrate_columns(db: sqlite3.Connection) -> None:
+    """为旧数据目录补齐新增列（CREATE TABLE IF NOT EXISTS 不会改已有表）。"""
+    existing = {row["name"] for row in db.execute("PRAGMA table_info(frames)")}
+    additions = {
+        "subject_x": "INTEGER",
+        "subject_y": "INTEGER",
+        "subject_w": "INTEGER",
+        "subject_h": "INTEGER",
+        "subject_stale": "INTEGER NOT NULL DEFAULT 0",
+        "cut_after": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for name, decl in additions.items():
+        if name not in existing:
+            db.execute(f"ALTER TABLE frames ADD COLUMN {name} {decl}")

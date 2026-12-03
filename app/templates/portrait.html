@@ -1,0 +1,223 @@
+{% extends "base.html" %}
+{% block title %}竖屏取景 · 定格补拍台{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div class="page-head-text">
+    <h1>竖屏取景</h1>
+    <p class="lede">
+      为整条镜头填写一组固定的裁窗像素宽高；在需要保护的画格上标出主体框；
+      再勾选哪些画格<strong>之后</strong>允许换构图。系统会按镜头顺序找出换构图次数最少的排法——
+      每段共用一个固定裁窗，裁窗完全落在原图内，并包住段内所有主体框。
+    </p>
+  </div>
+  <a class="btn btn-ghost" href="{{ url_for('web.index') }}">回当前镜头</a>
+</section>
+
+{% if not state.frame_count %}
+  <section class="card empty-state">
+    <div class="empty-icon" aria-hidden="true">📱</div>
+    <h2>镜头还是空的</h2>
+    <p>先到「当前镜头」上传 PNG 画格，再回来设置竖屏取景。</p>
+    <a class="btn btn-primary" href="{{ url_for('web.index') }}">去上传画格</a>
+  </section>
+{% else %}
+
+{% if state.dimension_mismatch %}
+<section class="alert alert-conflict" role="alert">
+  <h2>画格尺寸不一致，无法排布</h2>
+  <p class="alert-sub">竖屏取景要求所有画格使用相同原图尺寸，当前检测到：
+    {% for d in state.dimensions %}<code>{{ d.w }}×{{ d.h }}</code>{% if not loop.last %}、{% endif %}{% endfor %}。
+    请先统一画格尺寸。</p>
+</section>
+{% endif %}
+
+{% if state.has_stale_boxes %}
+<section class="alert alert-conflict" role="alert" id="stale-boxes">
+  <h2>有带框画格在换图后尚未重新确认主体框</h2>
+  <p class="alert-sub">带主体框的画格换图后，主体位置可能已经变了。请勾选对应画格的「重新确认主体框」
+    （或调整主体框），再重新排布；未重新确认前排布会被拦下。</p>
+</section>
+{% endif %}
+
+<form method="post" action="{{ url_for('web.portrait_settings') }}" id="portrait-form">
+  <section class="card portrait-settings">
+    <div class="section-head">
+      <h2>1 · 固定裁窗（全镜头共用）</h2>
+      <span class="hint">像素宽高 · 裁窗必须完全落在原图内</span>
+    </div>
+    <div class="crop-inputs">
+      <label>裁窗宽
+        <input type="number" name="crop_w" min="1" max="20000" step="1" required
+               value="{{ state.crop.w if state.crop else '' }}" placeholder="例如 1080">
+      </label>
+      <span class="crop-x">×</span>
+      <label>裁窗高
+        <input type="number" name="crop_h" min="1" max="20000" step="1" required
+               value="{{ state.crop.h if state.crop else '' }}" placeholder="例如 1920">
+      </label>
+      {% if state.dimensions %}
+      <span class="hint">原图尺寸：{% for d in state.dimensions %}{{ d.w }}×{{ d.h }}{% if not loop.last %} / {% endif %}{% endfor %}</span>
+      {% endif %}
+    </div>
+    <p class="hint crop-note">
+      提示：裁窗宽高以像素填写。竖屏常见填法如 1080×1920（需原图至少这么大）。
+      每段一张裁窗，段内所有画格的裁窗位置固定不变。
+    </p>
+  </section>
+
+  <section class="card portrait-frames-card">
+    <div class="section-head">
+      <h2>2 · 主体框与换构图切点</h2>
+      <span class="hint">可拖拽框选；数值按原图像素填写。勾选「之后允许换构图」的位置才能作为切点。</span>
+    </div>
+
+    <div class="portrait-frame-list" id="portrait-frame-list">
+      {% for f in state.frames %}
+      <article class="portrait-frame {{ 'has-stale' if f.stale }}" data-fid="{{ f.id }}"
+               data-natural-w="{{ f.width }}" data-natural-h="{{ f.height }}">
+        <header class="pf-head">
+          <span class="pf-index">第 {{ f.index }} 格</span>
+          <span class="pf-name" title="{{ f.name }}">{{ f.name }}</span>
+          <span class="frame-dim">{{ f.width }}×{{ f.height }}</span>
+          {% if f.box %}<span class="badge badge-open">已标框</span>{% else %}<span class="badge badge-todo">未标框</span>{% endif %}
+          {% if f.stale %}<span class="badge badge-conflict">换图后待重新确认主体框</span>{% endif %}
+          {% if f.cut_after %}<span class="badge badge-confirmed">之后允许换构图（切点）</span>{% endif %}
+        </header>
+
+        <div class="pf-editor">
+          <div class="pf-canvas" data-box-editor>
+            <img src="{{ f.url }}" alt="第 {{ f.index }} 格" draggable="false">
+            <div class="pf-box"{% if f.box %} style="left: {{ (f.box.x / f.width * 100)|round(4) }}%; top: {{ (f.box.y / f.height * 100)|round(4) }}%; width: {{ (f.box.w / f.width * 100)|round(4) }}%; height: {{ (f.box.h / f.height * 100)|round(4) }}%;"{% else %} hidden{% endif %}>
+              <span class="pf-box-handle"></span>
+            </div>
+            <span class="pf-hint">在图上拖拽可框选主体</span>
+          </div>
+
+          <div class="pf-fields">
+            <div class="pf-box-fields">
+              <label>x <input type="number" step="1" min="0" name="box_x_{{ f.id }}" value="{{ f.box.x if f.box else '' }}" placeholder="—"></label>
+              <label>y <input type="number" step="1" min="0" name="box_y_{{ f.id }}" value="{{ f.box.y if f.box else '' }}" placeholder="—"></label>
+              <label>宽 <input type="number" step="1" min="1" name="box_w_{{ f.id }}" value="{{ f.box.w if f.box else '' }}" placeholder="—"></label>
+              <label>高 <input type="number" step="1" min="1" name="box_h_{{ f.id }}" value="{{ f.box.h if f.box else '' }}" placeholder="—"></label>
+              <button type="button" class="btn btn-ghost btn-sm pf-clear-box">清除框</button>
+            </div>
+            <p class="hint">主体框需完整落在原图内；留空表示该格不保护主体。</p>
+
+            <label class="pf-check pf-cut">
+              <input type="checkbox" name="cut_after_{{ f.id }}" value="1" {{ 'checked' if f.cut_after else '' }}>
+              此格之后允许换构图（可作切点）
+            </label>
+
+            {% if f.stale %}
+            <label class="pf-check pf-reconfirm">
+              <input type="checkbox" name="reconfirm_{{ f.id }}" value="1">
+              重新确认主体框（换图后必须确认）
+            </label>
+            {% endif %}
+          </div>
+        </div>
+        <p class="pf-crop-hint">原图坐标：主体框 x={{ f.box.x if f.box else '—' }}, y={{ f.box.y if f.box else '—' }},
+          w={{ f.box.w if f.box else '—' }}, h={{ f.box.h if f.box else '—' }}</p>
+      </article>
+      {% endfor %}
+    </div>
+
+    <div class="portrait-actions">
+      <button class="btn btn-ghost" type="submit" formaction="{{ url_for('web.portrait_settings') }}">
+        保存设置（暂不排布）
+      </button>
+      <button class="btn btn-primary" type="submit" formaction="{{ url_for('web.portrait_solve') }}">
+        保存并计算排布（换构图最少）
+      </button>
+      <span class="hint">排布成功后会生成裁切预览；镜头改动后需重新排布。</span>
+    </div>
+  </section>
+</form>
+
+<section id="plan-result" class="portrait-result">
+  {% if state.plan_stale %}
+  <section class="alert alert-conflict" role="alert" id="plan-stale">
+    <h2>镜头或取景设置已改动，排布已过期</h2>
+    <p class="alert-sub">画格顺序、图片、主体框、切点或裁窗发生了变化，之前的排布不再对应当前镜头。
+      裁切预览已关闭；请重新排布成功后再打开。</p>
+    <form method="post" action="{{ url_for('web.portrait_solve') }}" class="inline-form">
+      <input type="hidden" name="use_saved" value="1">
+      <button class="btn btn-primary btn-sm" type="submit">按当前设置重新排布</button>
+    </form>
+  </section>
+  {% endif %}
+
+  {% if state.conflicts %}
+  <section class="alert alert-conflict" role="alert" id="plan-conflicts">
+    <h2>排不开：发现 {{ state.conflicts|length }} 个冲突区段</h2>
+    <p class="alert-sub">以下区段在「允许换构图」的切点约束下无法共用一个裁窗。可调整主体框上方的可用切点。</p>
+    <ul class="conflict-list">
+      {% for c in state.conflicts %}
+      <li>
+        <span class="conflict-code">{{ c.code }}</span>
+        <span><strong>{{ c.frames[0].index }}–{{ c.frames[-1].index }} 格</strong>：{{ c.message }}
+          <span class="conflict-frames">
+            {% for fr in c.frames %}#{{ fr.index }} {{ fr.name }}{% if not loop.last %}；{% endif %}{% endfor %}
+          </span>
+        </span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  {% if state.plan %}
+  <section class="card plan-card" id="plan-success">
+    <div class="section-head">
+      <h2>3 · 排布结果：换构图 {{ state.plan.cut_count }} 次（{{ state.plan.segments|length }} 段）</h2>
+      <span class="hint">生成于 {{ state.plan.created_at }} · 裁窗 {{ state.plan.crop_w }}×{{ state.plan.crop_h }}</span>
+    </div>
+    <p class="hint plan-note">
+      每段共用同一固定裁窗。下方预览为裁后画面；段与段之间标出<strong>切点</strong>。
+      调序后主体框与切点会跟随原画格，但需重新排布才会更新这里的预览。
+    </p>
+
+    <div class="plan-segments">
+      {% for seg in state.plan.segments %}
+      <div class="plan-segment">
+        <header class="segment-head">
+          <span class="segment-num">段 {{ seg.number }}</span>
+          <span class="segment-range">{{ seg.range_label }}</span>
+          <span class="segment-crop mono">裁窗 x={{ seg.crop.x }} y={{ seg.crop.y }} · {{ seg.crop.w }}×{{ seg.crop.h }}</span>
+        </header>
+        <div class="segment-frames">
+          {% for f in seg.frames %}
+          <figure class="crop-fig">
+            <img src="{{ f.crop_url }}" alt="第 {{ f.index }} 格裁后画面" loading="lazy">
+            <figcaption>
+              <span>第 {{ f.index }} 格</span>
+              {% if f.box %}<span class="match-tag ok">主体框 #{{ f.index }}</span>{% endif %}
+            </figcaption>
+          </figure>
+          {% endfor %}
+        </div>
+      </div>
+      {% if not loop.last %}
+      <div class="cut-marker" role="separator">
+        <span class="cut-line"></span>
+        <span class="cut-badge">✂ 切点：第 {{ seg.end + 1 }} 格之后换构图</span>
+        <span class="cut-line"></span>
+      </div>
+      {% endif %}
+      {% endfor %}
+    </div>
+  </section>
+  {% elif not state.conflicts and not state.plan_stale %}
+  <section class="card empty-state" id="plan-empty">
+    <div class="empty-icon" aria-hidden="true">✂️</div>
+    <h2>还没有排布结果</h2>
+    <p>填写裁窗与主体框、勾选允许换构图的位置后，点击「保存并计算排布」。</p>
+  </section>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='portrait.js') }}"></script>
+{% endblock %}

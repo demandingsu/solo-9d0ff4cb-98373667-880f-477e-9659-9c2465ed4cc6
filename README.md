@@ -7,6 +7,9 @@
 目标与邻格仍是原格、照片也没换，才把所有目标格**一起替换**；位置挪动无妨；
 只要有一处对不上就指出冲突，当前镜头保持原样。
 
+镜头页另有**竖屏取景**入口：剪辑师填写原图像素裁窗宽高、标出要保留的主体框，
+并勾选允许换构图的位置；系统按镜头顺序求出换构图次数最少的排法，并预览裁后画面、标出切点。
+
 网页用 Docker Compose 启动。
 
 ---
@@ -81,6 +84,8 @@ python3 run.py                              # 监听 0.0.0.0:8000
    - 任一冲突 → 不落任何画格改动，返回 409 与冲突清单；HTML 路径直接渲染
      「确认未执行……当前镜头保持原样」报告（HTTP 409），订单保持 `open`、已传补拍照保留。
 8. 已确认单可查看接片结果与永久保留的开单原片快照；也可删除订单记录（不影响当前镜头）。
+9. **竖屏取景**（`/portrait`）：给整条镜头填写一组固定的裁窗像素宽高，在需要保护的画格上标出主体框，
+   再勾选哪些画格**之后**允许换构图；系统按镜头顺序求出换构图次数最少的排法。详见第 4.3 节。
 
 ## 4. 代码结构与接口
 
@@ -91,18 +96,19 @@ python3 run.py                              # 监听 0.0.0.0:8000
 ├── requirements.txt          # Flask==3.1.3, Pillow==13.0.0
 ├── run.py                    # 入口：create_app() + app.run
 ├── tests/
-│   └── selftest.py           # 96 项端到端断言（Flask test client + 标准库造 PNG）
+│   └── selftest.py           # 151 项端到端断言（Flask test client + 标准库造 PNG）
 └── app/
     ├── __init__.py           # 应用工厂、密钥持久化、404/413/500 处理
     ├── config.py             # DATA_DIR / 上传上限等配置
     ├── db.py                 # SQLite 连接、Schema、外键、WAL
     ├── imaging.py            # PNG 签名/IHDR 解析 + Pillow 校验 + SHA-256 + 文件名清洗
     ├── util.py               # 时间戳、ID、原子写文件
-    ├── services.py          # 全部领域逻辑：画格操作、开单快照、核对、上传、确认事务
+    ├── services.py          # 领域逻辑：画格操作、开单快照、核对、上传、确认事务
+    ├── portrait.py          # 竖屏取景：裁窗/主体框/切点、最少换构图排布、裁后预览
     ├── routes.py             # HTML 路由（PRG）+ 图片媒体路由 + /healthz
     ├── api.py                # JSON API（/api/...，与 HTML 共用 services）
-    ├── templates/             # base / index / orders / order_detail / error / _player
-    └── static/               # app.css（影棚暗色胶片风）、app.js（播放器/上传/拖拽/勾选）
+    ├── templates/             # base / index / portrait / orders / order_detail / error / _player
+    └── static/               # app.css、app.js（播放器/上传/拖拽/勾选）、portrait.js（拖框）
 ```
 
 数据模型（SQLite）：
@@ -139,9 +145,52 @@ python3 run.py                              # 监听 0.0.0.0:8000
 核对判定的唯一事实来源是 `services.evaluate_order()`，HTML 页面、列表冲突数、
 API 与确认前校验全部调用它，避免多处规则不一致。
 
+### 4.3 竖屏取景（portrait）
+
+页面 `/portrait`（顶部导航「竖屏取景」），领域逻辑集中在 `app/portrait.py`。
+
+1. **固定裁窗**：整条镜头共用一组裁窗像素宽高（`portrait_settings` 单行），
+   裁窗必须是整数像素，且能放进原图。
+2. **主体框**：每格可选填 `x / y / 宽 / 高`（原图像素），也可在缩略图上拖拽框选；
+   框必须完整落在原图内。只要求同尺寸 PNG 画格（尺寸不一致会作为冲突区段报告）。
+3. **切点**：勾选「此格之后允许换构图」的画格，其后的边界可作为切点。
+4. **最少换构图排布**：按镜头顺序切段，每段共用一个固定裁窗，
+   裁窗完全在原图内并包住段内所有主体框；切点只能落在被勾选的边界上。
+   求解为贪心线性扫描（可行性单调 ⇒ 最贪心即最少切点），并用暴力穷举对拍验证
+   （自测 10 组内置随机镜头 + 开发期 300 组随机镜头均无差异）。
+   排不开时返回并展示**冲突区段**（起始/结束画格、涉及画格清单与原因）。
+5. **裁后预览**：`/media/portrait/<plan_id>/<frame_id>.png` 按段裁窗实时裁切 PNG；
+   页面按段展示裁后画面，段与段之间标出「切点：第 N 格之后换构图」。
+6. **跟着画格走**：主体框、切点都写在 `frames` 行上，调序只改 `position`，
+   因此主体框和切点永远跟随稳定画格 ID。
+7. **换图后重新确认**：带主体框的画格换图（单格「换图」或补拍单确认替换）后，
+   `subject_stale=1`，页面标红提示；排布会以 `subject_stale` 冲突拦下，
+   须勾选「重新确认主体框」（或调整框）后才能重新排布。
+8. **已改动需重排**：拍布结果带 `fingerprint`（画格顺序/哈希/尺寸、主体框、切点、裁窗）。
+   任一变化都会让页面显示「排布已过期」，并拒绝裁切预览（409）；重新排布成功后才恢复预览。
+
+相关表：
+- `portrait_settings(id=1, crop_w, crop_h, updated_at, last_attempt_at,
+  last_attempt_fingerprint, last_conflict_json)`
+- `portrait_plans(id, created_at, crop_w, crop_h, fingerprint, cut_count, segments_json)`
+  只保留最近一次成功排布；`segments_json` 内含每段裁窗与段内画格 ID 快照。
+- `frames` 新增 `subject_x/y/w/h`、`subject_stale`、`cut_after` 六列，
+  旧数据目录启动时由 `init_db()` 自动补列（`ALTER TABLE`）。
+
+竖屏取景相关路由：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/portrait` | 竖屏取景页（裁窗、主体框、切点、排布、裁后预览） |
+| POST | `/portrait/settings` | HTML 保存裁窗 / 主体框 / 切点 |
+| POST | `/portrait/solve` | HTML 保存并排布（`use_saved=1` 时按已保存设置重排） |
+| GET | `/media/portrait/<plan_id>/<frame_id>.png` | 裁后画面（排布过期返回 409） |
+| GET/POST | `/api/portrait`、`/api/portrait/settings`、`/api/portrait/solve` | JSON 等能力接口 |
+| PUT | `/api/portrait/frames/<id>/box`、`.../cut` | 单格设置主体框 / 切点 |
+
 ## 5. 自测与实测结果
 
-### 5.1 自动化端到端自测（96 项断言，全部通过）
+### 5.1 自动化端到端自测（151 项断言，全部通过）
 
 环境：Python 3.11.2，Flask 3.1.3，Pillow 13.0.0（依赖安装在 `/tmp/pylibs`）；
 脚本用标准库 `zlib/struct` 现场生成合法 PNG，用 Flask test client 走完整路由与服务层，
@@ -150,11 +199,11 @@ API 与确认前校验全部调用它，避免多处规则不一致。
 ```bash
 PYTHONPATH=/tmp/pylibs python3 tests/selftest.py   # 有正常装依赖的环境可直接 python3 tests/selftest.py
 # 结果：exit=0
-# 自测汇总：通过 96 项，失败 0 项
+# 自测汇总：通过 151 项，失败 0 项
 # 全部自测通过 ✅
 ```
 
-六个场景及断言数（按 `check()` 调用计）：
+八个场景及断言数（按 `check()` 调用计）：
 
 - **A 顺利流程（47 项）**：5 张 PNG 上传与尺寸解析；非 PNG 拒绝；空勾选开单拒绝；
   B/C/D 开单后 6 条前后邻格指针与快照字节逐一等于开单原图；
@@ -176,6 +225,13 @@ PYTHONPATH=/tmp/pylibs python3 tests/selftest.py   # 有正常装依赖的环境
   HTML 多文件上传（follow redirects + flash）；HTML 移动表单真实交换顺序；
   HTML 开单 → 详情；两格 HTML 逐格上传 flash；HTML 确认 → 成功 flash 且 API 状态 confirmed；
   未知订单 404 友好页；缺失补拍照媒体 404。
+- **G 竖屏取景（50 项）**：裁窗/主体框输入校验；切点不足时 `no_allowed_cut` 冲突区段
+  （范围 3–6 格）；补足切点后换构图次数 2 且分段 0–1/2–3/4–5；逐段验证裁窗在原图内
+  且包住全部主体框、段内共用；裁后 PNG 尺寸与主体像素；页面标出切点；调序后主体框与切点
+  跟随画格且排布过期、裁切预览 409、重排后恢复；换图后 `subject_stale` 拦下排布、
+  重新确认后可排；HTML 表单全流程；尺寸不一致冲突。
+- **H 排布最优性与补拍联动（5 项）**：10 组随机镜头与暴力穷举的最少换构图次数逐一一致；
+  补拍单确认替换带框画格后同样标记待重新确认并拦下排布。
 
 ### 5.2 真实 WSGI 服务器 + curl HTTP 冒烟
 
@@ -196,6 +252,9 @@ PYTHONPATH=/tmp/pylibs python3 tests/selftest.py   # 有正常装依赖的环境
 
 另外：`python -m compileall` 对 `app/`、`run.py`、`tests/selftest.py` 编译通过；
 `docker-compose.yml` 经 PyYAML 解析，服务 `pickup-web` 的 build/ports/volumes 结构正确。
+另对竖屏取景做了真实 HTTP 冒烟：`/portrait` 200；上传 6 格 → 设置裁窗 120×160 与主体框 →
+`POST /api/portrait/solve` 返回 200、`cut_count=2`、分段 `(0,1)(2,3)(4,5)`；
+裁后媒体 200；调序后 `/api/portrait` 报 `plan_stale=true` 且裁后媒体 409。
 
 ## 6. 未完成的部分 / 已知限制（如实说明）
 
@@ -205,9 +264,10 @@ PYTHONPATH=/tmp/pylibs python3 tests/selftest.py   # 有正常装依赖的环境
    （Flask 3.1.3 / Pillow 13.0.0 / Python 3.11），且应用以 Dockerfile 中相同的
    `python run.py` 入口在真实端口完成了 HTTP 冒烟。**在有 Docker 的机器上执行
    `docker compose up --build` 应可直接运行，但这一步本环境未执行。**
-2. **前端 JS 未做真实浏览器自动化测试**：播放器、拖拽调序、文件拖放、快捷键等只做了
-   代码实现与静态资源可达性验证；业务正确性由 Flask test client / curl 在服务端与
-   模板渲染层覆盖。所有 JS 增强功能都有原生表单按钮兜底（增删、移动、换图、上传、确认）。
+2. **前端 JS 未做真实浏览器自动化测试**：播放器、拖拽调序、文件拖放、快捷键、
+   竖屏取景的拖拽框选等只做了代码实现与静态资源可达性验证；业务正确性由 Flask test
+   client / curl 在服务端与模板渲染层覆盖。所有 JS 增强功能都有原生表单按钮 / 数字
+   输入兜底（增删、移动、换图、上传、确认、裁窗与主体框填写、保存与排布）。
 3. **单镜头、单用户、无鉴权**：应用管理一个镜头序列，面向剪辑师本机/小团队内网使用；
    没有登录、多镜头/多项目、权限与审计用户概念。
 4. **仅支持 PNG**：不接受 JPEG/视频；单次请求总体上限约 72MB、单图默认 64MB
@@ -218,6 +278,12 @@ PYTHONPATH=/tmp/pylibs python3 tests/selftest.py   # 有正常装依赖的环境
 6. 查单核对为**打开页面/点击确认时实时计算**，没有 WebSocket 自动推送或定时轮询
    （列表页冲突数在每次加载时计算）。
 7. 未实现视频/帧序列导出、洋葱皮、绘图标注、协作锁等超出本次需求的功能。
+8. 竖屏取景只做「计算 + 预览」，不写出裁切后的 PNG 成片文件，也不导出裁窗时间线；
+   裁后画面由 `/media/portrait/...` 按排布实时裁切返回。
+9. 竖屏取景要求全镜头画格原图尺寸一致（按同一原图坐标系求交）；尺寸不一致会作为
+   `frame_size_mismatch` 冲突区段提示，不自动做缩放/对齐。
+10. 排布使用贪心线性扫描（可行性单调，已用暴力穷举对拍 10 组随机镜头）；主体框数量
+    很大时仍是 O(n) 级别，但不支持多镜头、按段手动微调裁窗等更复杂的分镜需求。
 
 ## 7. 交付文件核对
 
@@ -225,10 +291,10 @@ PYTHONPATH=/tmp/pylibs python3 tests/selftest.py   # 有正常装依赖的环境
 
 - 工程：`Dockerfile`、`docker-compose.yml`、`.dockerignore`、`.gitignore`、`requirements.txt`、`run.py`
 - 应用：`app/__init__.py`、`config.py`、`db.py`、`imaging.py`、`util.py`、`services.py`、
-  `routes.py`、`api.py`
-- 模板：`app/templates/base.html`、`index.html`、`orders.html`、`order_detail.html`、
-  `error.html`、`_player.html`
-- 静态：`app/static/app.css`、`app/static/app.js`
+  `portrait.py`、`routes.py`、`api.py`
+- 模板：`app/templates/base.html`、`index.html`、`portrait.html`、`orders.html`、
+  `order_detail.html`、`error.html`、`_player.html`
+- 静态：`app/static/app.css`、`app/static/app.js`、`app/static/portrait.js`
 - 测试与文档：`tests/selftest.py`、`README.md`
 
 运行期数据目录默认 `/workspace/data`（已被 `.gitignore` 忽略）；自测使用系统临时目录，

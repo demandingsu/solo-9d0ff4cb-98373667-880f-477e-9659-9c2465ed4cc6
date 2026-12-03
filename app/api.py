@@ -6,6 +6,7 @@ import functools
 from flask import Blueprint, jsonify, request
 
 from . import services as svc
+from . import portrait
 from .db import get_db
 from .imaging import PngError
 
@@ -19,6 +20,8 @@ def api_endpoint(fn):
             return fn(*args, **kwargs)
         except PngError as exc:
             return jsonify(error=f"PNG 校验失败：{exc}"), 400
+        except portrait.PortraitInputError as exc:
+            return jsonify(error=str(exc)), 400
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
         except LookupError as exc:
@@ -159,3 +162,51 @@ def order_confirm(order_id: str):
 def order_delete(order_id: str):
     svc.delete_order(get_db(), order_id)
     return jsonify(ok=True)
+
+
+# ---------------- 竖屏取景 ----------------
+
+@bp.get("/portrait")
+@api_endpoint
+def portrait_state():
+    return jsonify(portrait.build_state(get_db()))
+
+
+@bp.post("/portrait/settings")
+@api_endpoint
+def portrait_settings():
+    payload = request.get_json(silent=True) or {}
+    db = get_db()
+    crop_w, crop_h, inputs = portrait.parse_json_inputs(db, payload)
+    if crop_w is None or crop_h is None:
+        raise portrait.PortraitInputError("需要提供 crop_w 与 crop_h（裁窗像素宽高）")
+    crop = portrait.apply_settings(db, crop_w, crop_h, inputs)
+    state = portrait.build_state(db)
+    return jsonify(crop=crop, state=state)
+
+
+@bp.post("/portrait/solve")
+@api_endpoint
+def portrait_solve():
+    db = get_db()
+    result = portrait.compute_plan(db)
+    status = 200 if result["ok"] else 409
+    return jsonify(**result, state=portrait.build_state(db)), status
+
+
+@bp.put("/portrait/frames/<frame_id>/box")
+@api_endpoint
+def portrait_set_box(frame_id: str):
+    payload = request.get_json(silent=True) or {}
+    box = payload.get("box", payload.get("subject_box"))
+    # 重新设置主体框本身即视为重新确认（同时清除 subject_stale）
+    portrait.set_frame_box(get_db(), frame_id, box)
+    return jsonify(state=portrait.build_state(get_db()))
+
+
+@bp.put("/portrait/frames/<frame_id>/cut")
+@api_endpoint
+def portrait_set_cut(frame_id: str):
+    payload = request.get_json(silent=True) or {}
+    portrait.set_frame_cut(get_db(), frame_id, bool(payload.get("cut_after")))
+    return jsonify(state=portrait.build_state(get_db()))

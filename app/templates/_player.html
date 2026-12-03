@@ -31,6 +31,7 @@
     <button type="button" class="player-thumb {{ 'active' if loop.first else '' }}" data-index="{{ loop.index0 }}" title="第 {{ loop.index }} 格 {{ f.name }}">
       <img src="{{ f.url }}" alt="" loading="lazy">
       <span class="player-thumb-num">{{ loop.index }}</span>
+      {% if f.subject_box %}<span class="strip-box-tag" title="已标主体框">框</span>{% endif %}
     </button>
     {% endfor %}
   </div>

@@ -41,6 +41,21 @@
         num.textContent = String(i + 1);
         b.appendChild(img);
         b.appendChild(num);
+        // 竖屏取景标记随画格数据重建，避免重绘丢标签
+        if (f.subject_box) {
+          var boxTag = document.createElement("span");
+          boxTag.className = "strip-box-tag";
+          boxTag.title = "已标主体框";
+          boxTag.textContent = "框";
+          b.appendChild(boxTag);
+        }
+        if (f.cut_after) {
+          var cutTag = document.createElement("span");
+          cutTag.className = "strip-cut-tag";
+          cutTag.title = "此格之后允许换构图";
+          cutTag.textContent = "切";
+          b.appendChild(cutTag);
+        }
         b.addEventListener("click", function () { go(i); pause(); });
         strip.appendChild(b);
       });

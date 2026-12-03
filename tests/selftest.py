@@ -543,6 +543,409 @@ def scenario_html_flow(rep: Report) -> None:
     rep.check(rmedia.status_code == 404, "不存在的补拍照媒体 → 404")
 
 
+# ---------------------------------------------------------------------------
+# 场景 G：竖屏取景（裁窗、主体框、切点、最少换构图、冲突区段、过期重排）
+# ---------------------------------------------------------------------------
+
+def _png_with_marks(width: int, height: int, marks: list[tuple[int, int]],
+                    base: tuple[int, int, int] = (30, 30, 30)) -> bytes:
+    """生成一张在指定像素涂成亮色的 PNG，用于核对裁窗是否真的包住主体。"""
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            if any(abs(x - mx) <= 1 and abs(y - my) <= 1 for mx, my in marks):
+                raw += bytes((255, 40, 40))
+            else:
+                raw += bytes(base)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + _png_chunk(b"IEND", b""))
+
+
+def _crop_pixels(data: bytes) -> tuple[int, int, bytes]:
+    """用 Pillow 读取 PNG 的 RGB 原始像素（测试端独立校验裁窗）。"""
+    from PIL import Image
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    return image.width, image.height, image.tobytes()
+
+
+def _portrait_setup(client, crop_w, crop_h, frames: list[dict]) -> None:
+    payload = {"crop_w": crop_w, "crop_h": crop_h, "frames": frames}
+    r = client.post("/api/portrait/settings", json=payload)
+    assert r.status_code == 200, r.get_data(as_text=True)
+
+
+def _crop_fits(crop: dict, box: dict | None, width: int, height: int) -> bool:
+    if crop["x"] < 0 or crop["y"] < 0:
+        return False
+    if crop["x"] + crop["w"] > width or crop["y"] + crop["h"] > height:
+        return False
+    if box is None:
+        return True
+    return (crop["x"] <= box["x"] and crop["y"] <= box["y"]
+            and box["x"] + box["w"] <= crop["x"] + crop["w"]
+            and box["y"] + box["h"] <= crop["y"] + crop["h"])
+
+
+def scenario_portrait(rep: Report) -> None:
+    rep.section("场景 G：竖屏取景（最少换构图 / 裁窗约束 / 冲突 / 过期重排）")
+    app, client, _ = fresh_app(rep, "pickup-g-")
+    W, H = 240, 320
+    # 第 1–2 格主体在左上，第 3–4 格在右下，第 5–6 格回左上。
+    # 裁窗 120×160：左上一组与右下一组无法共用同一裁窗。
+    boxes = [
+        {"x": 20, "y": 20, "w": 16, "h": 16},      # 0 左上
+        {"x": 40, "y": 40, "w": 16, "h": 16},      # 1 左上
+        {"x": 200, "y": 290, "w": 16, "h": 16},    # 2 右下
+        {"x": 180, "y": 270, "w": 16, "h": 16},    # 3 右下
+        {"x": 30, "y": 30, "w": 16, "h": 16},      # 4 左上
+        {"x": 50, "y": 50, "w": 16, "h": 16},      # 5 左上
+    ]
+    marks = [(b["x"] + 2, b["y"] + 2) for b in boxes]
+    pngs = [_png_with_marks(W, H, [m], (20 + i * 10, 20, 30))
+            for i, m in enumerate(marks)]
+    upload_pngs(client, [(f"p{i}.png", d) for i, d in enumerate(pngs)])
+    ids = get_ids(client)
+    rep.check(len(ids) == 6, "竖屏取景：6 张 240×320 PNG 上传成功")
+
+    st = client.get("/api/portrait").get_json()
+    rep.check(st["frame_count"] == 6 and st["crop"] is None,
+              "初始状态：有画格、尚未设置裁窗")
+    page_resp = client.get("/portrait")
+    page = page_resp.get_data(as_text=True)
+    rep.check(page_resp.status_code == 200 and "竖屏取景" in page and "固定裁窗" in page,
+              "竖屏取景页可打开并含裁窗输入")
+
+    # ---- 输入校验 ----
+    r = client.post("/api/portrait/solve")
+    rep.check(r.status_code == 400, "未填裁窗直接排布 → 400", str(r.status_code))
+    _portrait_setup(client, 400, 400, [])
+    r = client.post("/api/portrait/solve")
+    body = r.get_json()
+    rep.check(r.status_code == 409 and any(c["code"] == "crop_exceeds_frame"
+                                          for c in body["conflicts"]),
+              "裁窗超出原图 → 冲突 crop_exceeds_frame",
+              str([c["code"] for c in body["conflicts"]]))
+    r = client.post("/api/portrait/settings", json={
+        "crop_w": 120, "crop_h": 160,
+        "frames": [{"id": ids[0], "box": {"x": 200, "y": 10, "w": 100, "h": 50}}],
+    })
+    rep.check(r.status_code == 400, "主体框超出原图 → 400", str(r.status_code))
+    r = client.post("/api/portrait/settings", json={
+        "crop_w": "abc", "crop_h": 160,
+    })
+    rep.check(r.status_code == 400, "非整数裁窗 → 400", str(r.status_code))
+
+    # ---- 切点只在第 2 格之后（index 1）：无法排开 ----
+    _portrait_setup(client, 120, 160, [
+        {"id": ids[i], "box": boxes[i], "cut_after": (i == 1)}
+        for i in range(6)
+    ])
+    st = client.get("/api/portrait").get_json()
+    rep.check(st["crop"] == {"w": 120, "h": 160}, "裁窗 120×160 已保存")
+    rep.check(all(f["box"] == boxes[i] for i, f in enumerate(st["frames"])),
+              "6 个主体框按画格 ID 保存")
+
+    r = client.post("/api/portrait/solve")
+    body = r.get_json()
+    rep.check(r.status_code == 409 and body["ok"] is False,
+              "切点不足时排不开 → 409", str(r.status_code))
+    codes = [c["code"] for c in body["conflicts"]]
+    rep.check("no_allowed_cut" in codes, "冲突区段给出 no_allowed_cut", str(codes))
+    conflict = next(c for c in body["conflicts"] if c["code"] == "no_allowed_cut")
+    rep.check(conflict["start"] == 2 and conflict["end"] == 5,
+              "冲突区段为第 3–6 格（0 基 2–5）",
+              f"start={conflict['start']} end={conflict['end']}")
+    rep.check(conflict["frames"][0]["index"] == 3
+              and conflict["frames"][-1]["index"] == 6,
+              "冲突区段标出具体画格序号 3–6")
+    page = client.get("/portrait").get_data(as_text=True)
+    rep.check("排不开" in page and "冲突区段" in page and "no_allowed_cut" in page,
+              "页面展示冲突区段与原因")
+
+    # ---- 增加切点：index 1、3（4 备用）→ 三段：(0–1)(2–3)(4–5)，换构图 2 次 ----
+    _portrait_setup(client, 120, 160, [
+        {"id": ids[i], "box": boxes[i], "cut_after": i in (1, 3, 4)}
+        for i in range(6)
+    ])
+    r = client.post("/api/portrait/solve")
+    body = r.get_json()
+    rep.check(r.status_code == 200 and body["ok"] is True,
+              "补充切点后排布成功", f"{r.status_code} {body.get('conflicts')}")
+    rep.check(body["cut_count"] == 2, "换构图次数为 2（最少）", str(body["cut_count"]))
+    segs = body["segments"]
+    rep.check([(s["start"], s["end"]) for s in segs] == [(0, 1), (2, 3), (4, 5)],
+              "分段为 0–1 / 2–3 / 4–5（0 基）", str([(s['start'], s['end']) for s in segs]))
+
+    state = client.get("/api/portrait").get_json()
+    plan = state["plan"]
+    rep.check(plan is not None and plan["cut_count"] == 2, "状态接口返回排布结果")
+    fit_ok = True
+    detail = []
+    for seg in plan["segments"]:
+        if not _crop_fits(seg["crop"], None, W, H):
+            fit_ok = False
+            detail.append(f"段{seg['number']}裁窗越界")
+        for f in seg["frames"]:
+            if not _crop_fits(seg["crop"], boxes[f["index"] - 1], W, H):
+                fit_ok = False
+                detail.append(f"段{seg['number']}未包住第{f['index']}格")
+    rep.check(fit_ok, "每段裁窗完全在原图内且包住段内全部主体框", "; ".join(detail))
+    crops = [(s["crop"]["x"], s["crop"]["y"], s["crop"]["w"], s["crop"]["h"])
+             for s in plan["segments"]]
+    rep.check(len(set(crops)) == 3, "三段各用各的固定裁窗（段内共用）")
+    rep.check(all(s["crop"]["w"] == 120 and s["crop"]["h"] == 160
+                  for s in plan["segments"]), "所有段裁窗宽高均为设置的 120×160")
+
+    # ---- 裁后画面预览：尺寸正确 + 主体像素被保留 ----
+    seg0 = plan["segments"][0]
+    frame0 = seg0["frames"][0]
+    media = client.get(frame0["crop_url"])
+    rep.check(media.status_code == 200 and media.mimetype == "image/png",
+              "裁后画面媒体路由 → PNG", str(media.status_code))
+    cw, ch_, pixels = _crop_pixels(media.data)
+    rep.check((cw, ch_) == (120, 160), "裁后画面尺寸 == 裁窗 120×160", f"{cw}x{ch_}")
+    b = boxes[0]
+    cx = b["x"] + 2 - seg0["crop"]["x"]
+    cy = b["y"] + 2 - seg0["crop"]["y"]
+    idx = (cy * cw + cx) * 3
+    rep.check(tuple(pixels[idx:idx + 3]) == (255, 40, 40),
+              "裁后画面在主体位置保留主体像素", str(tuple(pixels[idx:idx + 3])))
+    # 段 2 的裁窗应装在右下；验证右下的主体也在裁后画面中
+    seg1 = plan["segments"][1]
+    media1 = client.get(seg1["frames"][0]["crop_url"])
+    cw1, ch1, pix1 = _crop_pixels(media1.data)
+    b2 = boxes[2]
+    cx2 = b2["x"] + 2 - seg1["crop"]["x"]
+    cy2 = b2["y"] + 2 - seg1["crop"]["y"]
+    idx2 = (cy2 * cw1 + cx2) * 3
+    rep.check(tuple(pix1[idx2:idx2 + 3]) == (255, 40, 40),
+              "第二段裁窗包含其右下主体像素", str(tuple(pix1[idx2:idx2 + 3])))
+    page = client.get("/portrait").get_data(as_text=True)
+    rep.check("切点：第 2 格之后换构图" in page
+              and "切点：第 4 格之后换构图" in page
+              and "切点：第 6 格之后" not in page,
+              "页面标出切点且末尾段后不标切点")
+    rep.check("/media/portrait/" in page, "页面嵌入裁后画面预览")
+
+    # ---- 调序：主体框与切点跟着原画格走；提示重排；重排后才恢复预览 ----
+    before = {f["id"]: (f["box"], f["cut_after"]) for f in state["frames"]}
+    swapped = [ids[1], ids[2], ids[3], ids[4], ids[5], ids[0]]
+    r = client.post("/api/frames/reorder", json={"ids": swapped})
+    rep.check(r.status_code == 200, "调序成功")
+    st2 = client.get("/api/portrait").get_json()
+    after = {f["id"]: (f["box"], f["cut_after"]) for f in st2["frames"]}
+    rep.check(before == after, "调序后主体框与切点跟随原画格（ID 不变）")
+    rep.check(st2["plan"] is None and st2["plan_stale"] is True,
+              "镜头已改动：排布过期并提示重排")
+    page = client.get("/portrait").get_data(as_text=True)
+    rep.check("排布已过期" in page and "重新排布" in page, "页面出现「排布已过期，请重排」提示")
+    stale_media = client.get(frame0["crop_url"])
+    rep.check(stale_media.status_code == 409,
+              "排布过期时裁切预览被关闭（409）", str(stale_media.status_code))
+    r = client.post("/portrait/solve", data={"use_saved": "1"})
+    rep.check(r.status_code == 302, "按已保存设置重排 → 重定向")
+    st3 = client.get("/api/portrait").get_json()
+    rep.check(st3["plan"] is not None and st3["plan_stale"] is False,
+              "重排成功后才恢复裁切预览")
+    fresh = client.get(st3["plan"]["segments"][0]["frames"][0]["crop_url"])
+    rep.check(fresh.status_code == 200, "重排后裁切预览可打开", str(fresh.status_code))
+
+    # ---- 带框画格换图后必须重新确认主体框 ----
+    new_png = _png_with_marks(W, H, [(200, 300)], (90, 10, 10))
+    r = client.post(f"/api/frames/{ids[4]}/replace",
+                    data={"image": (io.BytesIO(new_png), "p4-new.png")},
+                    content_type="multipart/form-data")
+    rep.check(r.status_code == 200, "换图成功")
+    st4 = client.get("/api/portrait").get_json()
+    rep.check(st4["has_stale_boxes"] is True
+              and next(f for f in st4["frames"] if f["id"] == ids[4])["stale"] is True,
+              "带框画格换图后标记为待重新确认主体框")
+    rep.check(st4["plan_stale"] is True, "换图后旧排布同样视为过期")
+    r = client.post("/api/portrait/solve")
+    body = r.get_json()
+    rep.check(r.status_code == 409 and any(c["code"] == "subject_stale"
+                                          for c in body["conflicts"]),
+              "未重新确认主体框时排布被拦下（subject_stale）", str(r.status_code))
+    page = client.get("/portrait").get_data(as_text=True)
+    rep.check("重新确认主体框" in page and "换图后必须确认" in page,
+              "页面给出重新确认主体框入口")
+    _portrait_setup(client, 120, 160, [{"id": ids[4], "reconfirm": True}])
+    st5 = client.get("/api/portrait").get_json()
+    rep.check(st5["has_stale_boxes"] is False, "勾选重新确认后 stale 清除")
+    r = client.post("/api/portrait/solve")
+    rep.check(r.status_code == 200 and r.get_json()["ok"] is True,
+              "重新确认后可再次排布成功",
+              f"{r.status_code} {r.get_json().get('conflicts')}")
+
+    # ---- HTML 表单全流程 ----
+    page = client.get("/portrait").get_data(as_text=True)
+    rep.check('name="crop_w"' in page and ('name="cut_after_' + ids[0] + '"') in page,
+              "HTML 表单含裁窗与逐格切点字段")
+    order_now = [f["id"] for f in client.get("/api/portrait").get_json()["frames"]]
+    form = {"crop_w": "100", "crop_h": "140"}
+    for fid in order_now:
+        b = boxes[ids.index(fid)]
+        # 第 4 格换过图但仍用原框：HTML 表单需要勾「重新确认主体框」
+        form[f"box_x_{fid}"] = str(b["x"])
+        form[f"box_y_{fid}"] = str(b["y"])
+        form[f"box_w_{fid}"] = str(b["w"])
+        form[f"box_h_{fid}"] = str(b["h"])
+        if fid == ids[4]:
+            form[f"reconfirm_{fid}"] = "1"
+    form[f"cut_after_{order_now[1]}"] = "1"
+    form[f"cut_after_{order_now[3]}"] = "1"
+    r = client.post("/portrait/settings", data=form, follow_redirects=True)
+    text = r.get_data(as_text=True)
+    rep.check(r.status_code == 200 and "竖屏取景设置已保存" in text,
+              "HTML 保存设置表单 → flash 成功")
+    st6 = client.get("/api/portrait").get_json()
+    rep.check(st6["crop"] == {"w": 100, "h": 140}, "HTML 表单保存的裁窗生效")
+    rep.check(next(f for f in st6["frames"] if f["id"] == order_now[1])["cut_after"]
+              is True, "HTML 表单保存的切点生效")
+    r = client.post("/portrait/solve", data=form, follow_redirects=True)
+    rep.check(r.status_code == 200, "HTML 保存并排布 → 页面刷新", str(r.status_code))
+    st7 = client.get("/api/portrait").get_json()
+    rep.check(st7["plan"] is not None or st7["conflicts"] is not None,
+              "HTML 排布后页面状态有结果（成功或冲突区段）")
+
+    # ---- 尺寸不一致 ----
+    upload_pngs(client, [("odd.png", make_png(50, 50, (5, 5, 5)))])
+    st8 = client.get("/api/portrait").get_json()
+    rep.check(st8["dimension_mismatch"] is True, "尺寸不一致被检出于状态")
+    r = client.post("/api/portrait/solve")
+    body = r.get_json()
+    rep.check(r.status_code == 409 and any(c["code"] == "frame_size_mismatch"
+                                          for c in body["conflicts"]),
+              "尺寸不一致时排布给出 frame_size_mismatch 冲突")
+
+
+
+# ---------------------------------------------------------------------------
+# 场景 H：排布最少换构图（与穷举对照）、补拍确认替换后的主体框确认
+# ---------------------------------------------------------------------------
+
+def _brute_min_cuts(boxes: list, allowed: list[bool], cw: int, ch: int,
+                    width: int, height: int) -> int | None:
+    """穷举所有合法分段，返回最少换构图次数；无法分段返回 None。"""
+    n = len(boxes)
+
+    def feasible(i: int, j: int) -> bool:
+        lo_x, hi_x = 0, width - cw
+        lo_y, hi_y = 0, height - ch
+        for k in range(i, j + 1):
+            b = boxes[k]
+            if not b:
+                continue
+            lo_x = max(lo_x, b["x"] + b["w"] - cw)
+            hi_x = min(hi_x, b["x"])
+            lo_y = max(lo_y, b["y"] + b["h"] - ch)
+            hi_y = min(hi_y, b["y"])
+        return lo_x <= hi_x and lo_y <= hi_y
+
+    import functools
+
+    @functools.lru_cache(maxsize=None)
+    def dp(i: int):
+        if i == n:
+            return 0
+        best = None
+        for j in range(i, n):
+            if not feasible(i, j):
+                break
+            if j != n - 1 and not allowed[j]:
+                continue
+            rest = dp(j + 1)
+            if rest is None:
+                continue
+            cand = rest + (0 if j == n - 1 else 1)
+            best = cand if best is None else min(best, cand)
+        return best
+
+    return dp(0)
+
+
+def scenario_portrait_optimality(rep: Report) -> None:
+    rep.section("场景 H：排布换构图次数与穷举一致；补拍确认替换后需重新确认主体框")
+    import random
+
+    rng = random.Random(20261203)
+    W, H = 120, 160
+    mismatches = 0
+    for case in range(10):
+        app, client, _ = fresh_app(rep, f"pickup-h{case}-")
+        n = rng.randint(3, 7)
+        pngs, boxes = [], []
+        for i in range(n):
+            bx = rng.randint(0, W - 20)
+            by = rng.randint(0, H - 20)
+            bw = rng.randint(5, 20)
+            bh = rng.randint(5, 20)
+            bx = min(bx, W - bw)
+            by = min(by, H - bh)
+            boxes.append({"x": bx, "y": by, "w": bw, "h": bh})
+            pngs.append((f"r{i}.png", _png_with_marks(W, H, [(bx + 1, by + 1)],
+                                                      (rng.randint(0, 60), 30, 40))))
+        upload_pngs(client, pngs)
+        ids = get_ids(client)
+        allowed = [rng.random() < 0.45 for _ in range(n)]
+        allowed[-1] = False
+        cw = rng.choice([30, 40, 50])
+        ch = rng.choice([40, 50, 60])
+        _portrait_setup(client, cw, ch, [
+            {"id": ids[i], "box": boxes[i], "cut_after": allowed[i]}
+            for i in range(n)
+        ])
+        r = client.post("/api/portrait/solve")
+        body = r.get_json()
+        expected = _brute_min_cuts(boxes, allowed, cw, ch, W, H)
+        if expected is None:
+            if r.status_code != 409 or body["ok"]:
+                mismatches += 1
+        else:
+            if r.status_code != 200 or body["cut_count"] != expected:
+                mismatches += 1
+            # 段结构必须真正覆盖 1..n 且段内裁窗可行
+            segs = body["segments"]
+            if segs:
+                covered = []
+                for s in segs:
+                    covered.extend(range(s["start"], s["end"] + 1))
+                if covered != list(range(n)):
+                    mismatches += 1
+    rep.check(mismatches == 0,
+              "10 组随机镜头：排布结果与穷举的最少换构图次数一致",
+              f"mismatches={mismatches}")
+
+    # ---- 补拍确认替换也会把带框画格标记为待重新确认 ----
+    app, client, _ = fresh_app(rep, "pickup-h-confirm-")
+    p1 = _png_with_marks(W, H, [(10, 10)], (20, 20, 30))
+    p2 = _png_with_marks(W, H, [(60, 80)], (40, 20, 30))
+    upload_pngs(client, [("a.png", p1), ("b.png", p2)])
+    ids = get_ids(client)
+    _portrait_setup(client, 60, 80, [
+        {"id": ids[0], "box": {"x": 5, "y": 5, "w": 10, "h": 10}},
+        {"id": ids[1], "box": {"x": 55, "y": 75, "w": 10, "h": 10}, "cut_after": True},
+    ])
+    r = client.post("/api/portrait/solve")
+    rep.check(r.status_code == 200 and r.get_json()["ok"], "两段排布成功")
+    oid = client.post("/api/orders", json={"name": "确认换图单", "frame_ids": [ids[0]]}).get_json()["order"]["id"]
+    iid = client.get(f"/api/orders/{oid}").get_json()["evaluation"]["items"][0]["id"]
+    upload_one(client, f"/api/orders/{oid}/items/{iid}/upload", "a-r.png",
+               _png_with_marks(W, H, [(8, 8)], (10, 90, 10)))
+    r = client.post(f"/api/orders/{oid}/confirm")
+    rep.check(r.status_code == 200 and r.get_json()["ok"], "补拍单确认替换成功")
+    st = client.get("/api/portrait").get_json()
+    rep.check(st["has_stale_boxes"] is True,
+              "补拍确认替换后，带框画格同样需要重新确认主体框")
+    r = client.post("/api/portrait/solve")
+    rep.check(r.status_code == 409
+              and any(c["code"] == "subject_stale" for c in r.get_json()["conflicts"]),
+              "补拍替换后未重新确认主体框 → 排布被拦下")
+
+
 def main() -> int:
     rep = Report()
     scenario_happy(rep)
@@ -551,6 +954,8 @@ def main() -> int:
     scenario_boundary_reorder(rep)
     scenario_persistence(rep)
     scenario_html_flow(rep)
+    scenario_portrait(rep)
+    scenario_portrait_optimality(rep)
 
     print(f"\n{'#' * 72}\n自测汇总：通过 {rep.passed} 项，失败 {rep.failed} 项")
     if rep.failures:

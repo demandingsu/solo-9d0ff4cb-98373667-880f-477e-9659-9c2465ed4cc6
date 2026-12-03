@@ -9,9 +9,12 @@
       系统会留存当时各目标格与紧邻前后格的照片，供摄影师照着前后画面接动作。
     </p>
   </div>
-  <a class="btn btn-ghost" href="{{ url_for('web.order_list') }}">
-    补拍单列表{% if order_count %}<span class="count-badge">{{ order_count }}</span>{% endif %}
-  </a>
+  <div class="head-actions">
+    <a class="btn btn-ghost" href="{{ url_for('web.portrait_page') }}">竖屏取景</a>
+    <a class="btn btn-ghost" href="{{ url_for('web.order_list') }}">
+      补拍单列表{% if order_count %}<span class="count-badge">{{ order_count }}</span>{% endif %}
+    </a>
+  </div>
 </section>
 
 <section class="card upload-card">

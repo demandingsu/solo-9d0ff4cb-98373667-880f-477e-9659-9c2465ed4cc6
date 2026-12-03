@@ -9,6 +9,7 @@ from flask import (
 )
 
 from . import services as svc
+from . import portrait
 from .db import get_db
 from .imaging import PngError
 
@@ -46,6 +47,84 @@ def index():
         player_frames=frame_views,
         order_count=len(orders),
     )
+
+
+# ---------------------------------------------------------------------------
+# 竖屏取景
+# ---------------------------------------------------------------------------
+
+@bp.get("/portrait")
+def portrait_page():
+    db = get_db()
+    state = portrait.build_state(db)
+    return render_template(
+        "portrait.html",
+        state=state,
+        player_frames=[svc.frame_view(r) for r in svc.list_frames(db)],
+    )
+
+
+@bp.post("/portrait/settings")
+def portrait_settings():
+    db = get_db()
+    try:
+        crop_w, crop_h, inputs = portrait.parse_form_inputs(db, request.form)
+        crop = portrait.apply_settings(db, crop_w, crop_h, inputs)
+        state = portrait.build_state(db)
+        if state["has_stale_boxes"]:
+            flash(f"裁窗 {crop['w']}×{crop['h']} 等设置已保存；但仍有带框画格在换图后"
+                  "未重新确认主体框，排布会被拦下。", "error")
+        else:
+            flash(f"竖屏取景设置已保存：固定裁窗 {crop['w']}×{crop['h']}；"
+                  "主体框与切点已按画格保存。", "success")
+    except portrait.PortraitInputError as exc:
+        flash(f"设置未保存：{exc}", "error")
+    return redirect(url_for("web.portrait_page"))
+
+
+@bp.post("/portrait/solve")
+def portrait_solve():
+    db = get_db()
+    try:
+        if request.form.get("use_saved") != "1":
+            # 「保存并计算排布」：先保存表单里的裁窗 / 主体框 / 切点
+            crop_w, crop_h, inputs = portrait.parse_form_inputs(db, request.form)
+            portrait.apply_settings(db, crop_w, crop_h, inputs)
+        result = portrait.compute_plan(db)
+        if result["ok"]:
+            flash(f"排布成功：整条镜头只需换构图 {result['cut_count']} 次"
+                  f"（{len(result['segments'])} 段）。", "success")
+        else:
+            flash(f"排不开：发现 {len(result['conflicts'])} 个冲突区段，"
+                  "请在下方修正主体框或增加允许换构图的切点。", "error")
+    except portrait.PortraitInputError as exc:
+        flash(f"无法排布：{exc}", "error")
+    return redirect(url_for("web.portrait_page") + "#plan-result")
+
+
+@bp.get("/media/portrait/<plan_id>/<frame_id>.png")
+def media_portrait(plan_id: str, frame_id: str):
+    from io import BytesIO
+
+    from flask import Response
+
+    try:
+        data = portrait.crop_bytes(get_db(), plan_id, frame_id)
+    except RuntimeError:
+        # 镜头已改动：排布过期，必须重新排布后才能预览裁剪画面
+        # 浏览器 <img> 请求不接受 HTML，返回空 409 让图片显示为损坏；页面请求给友好说明页
+        accept = request.headers.get("Accept", "")
+        if "image/" in accept and "text/html" not in accept:
+            return Response(status=409)
+        return render_template(
+            "error.html", code=409,
+            message="镜头已改动，当前排布已过期。请回到竖屏取景页重新排布后再打开裁切预览。",
+        ), 409
+    if data is None:
+        abort(404)
+    resp = Response(BytesIO(data).getvalue(), mimetype="image/png")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @bp.post("/frames/add")
